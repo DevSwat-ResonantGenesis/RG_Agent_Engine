@@ -2020,10 +2020,9 @@ Respond in JSON:
         # Use TokenRouter image models via chat completions API
         tokenrouter_key = os.getenv("TOKENROUTER_API_KEY", "")
         if not tokenrouter_key:
-            # Fallback: try user's OpenAI key with DALL-E
-            openai_key = await self._get_user_api_key(session, "openai")
-            if not openai_key or "placeholder" in openai_key.lower():
-                return {"error": "No image generation API key available. TOKENROUTER_API_KEY is not set."}
+            openai_key = await self._provider_key(session, "openai", "OPENAI_API_KEY")
+            if not openai_key:
+                return {"error": "No image generation API key available (TokenRouter or OpenAI)."}
             return await self._tool_generate_image_dalle(prompt, size, openai_key)
 
         # Try TokenRouter image models in order of preference
@@ -2183,7 +2182,7 @@ Respond in JSON:
         if voice not in ("alloy", "echo", "fable", "onyx", "nova", "shimmer"):
             voice = "alloy"
 
-        openai_key = await self._get_user_api_key(session, "openai")
+        openai_key = await self._provider_key(session, "openai", "OPENAI_API_KEY")
         if not openai_key:
             return await self._generate_audio_gtts(text, voice)
 
@@ -2318,9 +2317,12 @@ Respond in JSON:
 
         suno_key = await self._get_user_api_key(session, "suno")
         if not suno_key:
+            fal_key = await self._provider_key(session, "fal", "FAL_KEY")
+            if fal_key:
+                return await self._generate_music_fal(prompt, tool_input or {}, fal_key)
             return {
-                "error": "No Suno API key found. To generate music, add your Suno API key in Settings > API Keys.",
-                "help": "Go to Settings > API Keys, select provider 'suno', and add your Suno API key.",
+                "error": "No music provider available. Add a Suno or fal API key in Settings > API Keys.",
+                "help": "Go to Settings > API Keys and add a key for provider 'suno' or 'fal'.",
             }
 
         make_instrumental = bool((tool_input or {}).get("instrumental", False))
@@ -2365,9 +2367,12 @@ Respond in JSON:
 
         replicate_key = await self._get_user_api_key(session, "replicate")
         if not replicate_key:
+            fal_key = await self._provider_key(session, "fal", "FAL_KEY")
+            if fal_key:
+                return await self._generate_video_fal(prompt, tool_input or {}, fal_key)
             return {
-                "error": "No Replicate API key found. To generate videos, add your Replicate API key in Settings > API Keys.",
-                "help": "Go to Settings > API Keys, select provider 'replicate', and add your Replicate API token.",
+                "error": "No video provider available. Add a Replicate or fal API key in Settings > API Keys.",
+                "help": "Go to Settings > API Keys and add a key for provider 'replicate' or 'fal'.",
             }
 
         print(f"[GENERATE_VIDEO] Calling Replicate API: prompt={prompt[:80]!r}", flush=True)
@@ -2434,6 +2439,97 @@ Respond in JSON:
         except Exception as e:
             print(f"[GENERATE_VIDEO] Exception: {e}", flush=True)
             return {"error": f"Video generation failed: {str(e)}"}
+
+    @staticmethod
+    def _real_key(value: Optional[str]) -> Optional[str]:
+        # Production env files carry short placeholder values for unused providers.
+        if not value:
+            return None
+        value = value.strip()
+        if len(value) < 20 or "placeholder" in value.lower():
+            return None
+        return value
+
+    async def _provider_key(self, session: Optional[AgentSession], provider: str, env_var: str) -> Optional[str]:
+        """The user's own key (BYOK) first, then the platform key from the environment."""
+        return self._real_key(await self._get_user_api_key(session, provider)) or self._real_key(os.getenv(env_var))
+
+    async def _fal_run(self, model: str, payload: Dict[str, Any], fal_key: str, *, timeout_s: int) -> Dict[str, Any]:
+        """Submit to the fal queue, poll until COMPLETED, return the result JSON."""
+        headers = {"Authorization": f"Key {fal_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            submit = await client.post(f"https://queue.fal.run/{model}", headers=headers, json=payload)
+            if submit.status_code not in (200, 201, 202):
+                raise RuntimeError(f"fal submit error ({submit.status_code}): {submit.text[:300]}")
+            job = submit.json()
+            status_url, response_url = job.get("status_url"), job.get("response_url")
+            if not status_url or not response_url:
+                raise RuntimeError("fal did not return queue URLs")
+            deadline = time.monotonic() + timeout_s
+            while True:
+                status = await client.get(status_url, headers=headers)
+                if status.status_code not in (200, 202):
+                    raise RuntimeError(f"fal status error ({status.status_code}): {status.text[:300]}")
+                if status.json().get("status") == "COMPLETED":
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"fal request {job.get('request_id')} still running after {timeout_s}s")
+                await asyncio.sleep(3)
+            # fal reports failed requests as COMPLETED too; the result call returns the error.
+            result = await client.get(response_url, headers=headers)
+            if result.status_code != 200:
+                raise RuntimeError(f"fal result error ({result.status_code}): {result.text[:300]}")
+            return result.json()
+
+    async def _generate_music_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str) -> Dict[str, Any]:
+        if len(prompt) < 10:
+            return {"error": "Describe the music in at least 10 characters (style, mood, instruments)."}
+        instrumental = bool(tool_input.get("instrumental", False))
+        lyrics = str(tool_input.get("lyrics") or "").strip()
+        payload: Dict[str, Any] = {"prompt": prompt[:2000], "is_instrumental": instrumental}
+        if not instrumental:
+            if lyrics:
+                payload["lyrics"] = lyrics[:3500]
+            else:
+                payload["lyrics_optimizer"] = True
+        model = os.getenv("FAL_MUSIC_MODEL", "fal-ai/minimax-music/v2.6")
+        print(f"[GENERATE_MUSIC] Calling fal {model}: prompt={prompt[:80]!r}", flush=True)
+        try:
+            data = await self._fal_run(model, payload, fal_key, timeout_s=240)
+        except Exception as e:
+            print(f"[GENERATE_MUSIC] fal exception: {e}", flush=True)
+            return {"error": f"Music generation failed: {e}"}
+        audio_url = (data.get("audio") or {}).get("url")
+        if not audio_url:
+            return {"error": f"Music generation returned no audio: {str(data)[:300]}"}
+        return {"success": True, "audio_url": audio_url, "prompt": prompt, "provider": "fal", "model": model}
+
+    async def _generate_video_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str) -> Dict[str, Any]:
+        ratio = str(tool_input.get("aspect_ratio") or "landscape")
+        ratio = {"square": "1:1", "landscape": "16:9", "portrait": "9:16"}.get(ratio, ratio)
+        if ratio not in ("16:9", "9:16", "1:1"):
+            ratio = "16:9"
+        try:
+            duration = min(15, max(3, int(tool_input.get("duration", 5))))
+        except (TypeError, ValueError):
+            duration = 5
+        payload = {
+            "prompt": prompt,
+            "duration": str(duration),
+            "aspect_ratio": ratio,
+            "generate_audio": bool(tool_input.get("with_audio", False)),
+        }
+        model = os.getenv("FAL_VIDEO_MODEL", "fal-ai/kling-video/v3/standard/text-to-video")
+        print(f"[GENERATE_VIDEO] Calling fal {model}: prompt={prompt[:80]!r}", flush=True)
+        try:
+            data = await self._fal_run(model, payload, fal_key, timeout_s=420)
+        except Exception as e:
+            print(f"[GENERATE_VIDEO] fal exception: {e}", flush=True)
+            return {"error": f"Video generation failed: {e}"}
+        video_url = (data.get("video") or {}).get("url")
+        if not video_url:
+            return {"error": f"Video generation returned no video: {str(data)[:300]}"}
+        return {"success": True, "video_url": video_url, "prompt": prompt, "provider": "fal", "model": model}
 
     async def start_session(
         self,
