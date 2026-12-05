@@ -18,6 +18,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .rg_tool_registry.observability import ToolObserver
+from . import billing_client
 _executor_observer = ToolObserver(system="executor")
 
 from .config import settings
@@ -59,6 +60,11 @@ except ImportError:
 
 import logging
 logger = logging.getLogger(__name__)
+
+# Credits held before each agent LLM step; the measured cost is charged afterwards (excess refunded).
+LLM_STEP_HOLD_CREDITS = int(os.getenv("AGENT_LLM_STEP_HOLD_CREDITS", "300"))
+# Held before a gpt-image call whose exact token count is only known from the response.
+IMAGE_HOLD_CREDITS = int(os.getenv("AGENT_IMAGE_HOLD_CREDITS", "300"))
 
 # ── LLM Client via UnifiedLLMClient (direct provider calls, no HTTP hop) ──
 from rg_llm import UnifiedLLMClient, LLMRequest as _RgLLMRequest
@@ -1972,6 +1978,56 @@ Respond in JSON:
             print(f"[BYOK] Failed to fetch {provider} key: {e}", flush=True)
         return None
 
+    @staticmethod
+    def _billing_user(session: Optional[AgentSession]) -> Optional[str]:
+        """The user to charge, or None for privileged and anonymous sessions."""
+        if not session or not session.user_id or str(session.user_id) == "anonymous":
+            return None
+        ctx = session.context or {}
+        truthy = lambda v: str(v).lower() in ("1", "true", "yes")  # noqa: E731
+        if truthy(ctx.get("is_superuser")) or truthy(ctx.get("unlimited_credits")) \
+                or str(ctx.get("user_role", "")).lower() in ("platform_owner", "admin"):
+            return None
+        return str(session.user_id)
+
+    async def _metered(
+        self,
+        session: Optional[AgentSession],
+        label: str,
+        hold_credits: int,
+        call,
+        usage_of,
+    ) -> Dict[str, Any]:
+        """Hold credits, run a paid provider call, then charge its measured usage (or release on failure).
+        `usage_of(result)` returns a billing usage dict, or None to charge nothing."""
+        user = self._billing_user(session)
+        hold_id = None
+        if user and hold_credits > 0:
+            try:
+                hold_id = await billing_client.reserve(user, hold_credits, "media", f"{session.id}:{label}",
+                                                       {"session_id": str(session.id), "tool": label})
+            except billing_client.InsufficientCredits as e:
+                return {"error": "insufficient_credits", "message": str(e), "credits_available": e.available,
+                        "credits_required": e.required}
+            except billing_client.BillingUnavailable:
+                return {"error": "billing_unavailable", "message": "Billing is temporarily unavailable; nothing was charged."}
+        try:
+            result = await call()
+        except Exception:
+            if hold_id:
+                await billing_client.release(hold_id)
+            raise
+        if hold_id:
+            usage = usage_of(result) if isinstance(result, dict) and result.get("success") else None
+            if usage is None:
+                await billing_client.release(hold_id)
+            else:
+                settled = await (billing_client.settle(hold_id, credits=usage, description=label) if isinstance(usage, int)
+                                 else billing_client.settle(hold_id, usage=usage, description=label))
+                if settled:
+                    result = {**result, "credits_charged": settled.get("charged", 0)}
+        return result
+
     async def _refresh_google_token(self, refresh_token: str) -> str:
         """Exchange a Google OAuth refresh token for a fresh access token."""
         client_id = os.getenv('GOOGLE_CLIENT_ID')
@@ -2008,120 +2064,54 @@ Respond in JSON:
         return token, None
 
     async def _tool_generate_image(self, tool_input: Dict[str, Any], *, session: Optional[AgentSession] = None) -> Dict[str, Any]:
-        """Generate an image using TokenRouter image models (GPT-5-image, Gemini Flash Image)."""
-        prompt = (tool_input or {}).get("prompt", "").strip()
+        """Generate an image with OpenAI gpt-image; billed from the token usage in the response."""
+        tool_input = tool_input or {}
+        prompt = (tool_input.get("prompt") or "").strip()
         if not prompt:
             return {"error": "Missing 'prompt' — describe the image you want to generate."}
-
-        size = (tool_input or {}).get("size", "1024x1024")
-        if size not in ("1024x1024", "1792x1024", "1024x1792"):
+        size = tool_input.get("size") or "1024x1024"
+        size = {"1792x1024": "1536x1024", "1024x1792": "1024x1536"}.get(size, size)
+        if size not in ("1024x1024", "1536x1024", "1024x1536"):
             size = "1024x1024"
+        quality = tool_input.get("quality") if tool_input.get("quality") in ("low", "medium", "high") else "medium"
+        openai_key, key_source = await self._provider_key_with_source(session, "openai", "OPENAI_API_KEY")
+        if not openai_key:
+            return {"error": "Image generation is not available: no OpenAI key configured."}
+        model = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2")
 
-        # Use TokenRouter image models via chat completions API
-        tokenrouter_key = os.getenv("TOKENROUTER_API_KEY", "")
-        if not tokenrouter_key:
-            openai_key = await self._provider_key(session, "openai", "OPENAI_API_KEY")
-            if not openai_key:
-                return {"error": "No image generation API key available (TokenRouter or OpenAI)."}
-            return await self._tool_generate_image_dalle(prompt, size, openai_key)
-
-        # Try TokenRouter image models in order of preference
-        image_models = ["openai/gpt-5-image", "openai/gpt-5-image-mini", "google/gemini-3.1-flash-image-preview"]
-        base_url = "https://api.tokenrouter.com/v1"
-
-        for model in image_models:
-            print(f"[GENERATE_IMAGE] Trying {model}: prompt={prompt[:80]!r}", flush=True)
-            try:
-                async with httpx.AsyncClient(timeout=120.0) as client:
-                    resp = await client.post(
-                        f"{base_url}/chat/completions",
-                        headers={
-                            "Authorization": f"Bearer {tokenrouter_key}",
-                            "Content-Type": "application/json",
-                        },
-                        json={
-                            "model": model,
-                            "messages": [
-                                {"role": "system", "content": "You are an image generation assistant. Generate the requested image. Respond ONLY with the image."},
-                                {"role": "user", "content": f"Generate an image: {prompt}"},
-                            ],
-                            "max_tokens": 4096,
-                        },
-                    )
-                    if resp.status_code != 200:
-                        print(f"[GENERATE_IMAGE] {model} HTTP {resp.status_code}: {resp.text[:200]}", flush=True)
-                        continue
-
-                    data = resp.json()
-                    choice = data.get("choices", [{}])[0]
-                    msg = choice.get("message", {})
-
-                    # Extract images from dedicated images field (GPT-5-image format)
-                    raw_images = msg.get("images") or []
-                    for img in raw_images:
-                        if isinstance(img, dict):
-                            img_url = ""
-                            if img.get("type") == "image_url":
-                                img_url = (img.get("image_url") or {}).get("url", "")
-                            elif img.get("url"):
-                                img_url = img["url"]
-                            if img_url:
-                                print(f"[GENERATE_IMAGE] SUCCESS via {model}: url_len={len(img_url)}", flush=True)
-                                return {
-                                    "success": True,
-                                    "image_url": img_url,
-                                    "revised_prompt": prompt,
-                                    "model": model,
-                                    "size": size,
-                                }
-
-                    # Check content for image URLs/base64
-                    content = msg.get("content") or ""
-                    if isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, dict) and block.get("type") == "image_url":
-                                url = (block.get("image_url") or {}).get("url", "")
-                                if url:
-                                    print(f"[GENERATE_IMAGE] SUCCESS via {model} (content block)", flush=True)
-                                    return {"success": True, "image_url": url, "revised_prompt": prompt, "model": model, "size": size}
-                    elif isinstance(content, str) and content:
-                        # Check for markdown images or data URIs
-                        import re as _re
-                        md_match = _re.search(r'!\[[^\]]*\]\(([^)]+)\)', content)
-                        if md_match:
-                            print(f"[GENERATE_IMAGE] SUCCESS via {model} (markdown)", flush=True)
-                            return {"success": True, "image_url": md_match.group(1), "revised_prompt": prompt, "model": model, "size": size}
-                        b64_match = _re.search(r'(data:image/[^;]+;base64,[A-Za-z0-9+/=]+)', content)
-                        if b64_match:
-                            print(f"[GENERATE_IMAGE] SUCCESS via {model} (base64)", flush=True)
-                            return {"success": True, "image_url": b64_match.group(1), "revised_prompt": prompt, "model": model, "size": size}
-
-                    print(f"[GENERATE_IMAGE] {model} returned no image in response", flush=True)
-            except Exception as e:
-                print(f"[GENERATE_IMAGE] {model} failed: {e}", flush=True)
-                continue
-
-        return {"error": "All image generation models failed. Please try again."}
-
-    async def _tool_generate_image_dalle(self, prompt: str, size: str, openai_key: str) -> Dict[str, Any]:
-        """Fallback: generate image via direct DALL-E API."""
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+        async def call() -> Dict[str, Any]:
+            async with httpx.AsyncClient(timeout=180.0) as client:
                 resp = await client.post(
                     "https://api.openai.com/v1/images/generations",
-                    headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
-                    json={"model": "dall-e-3", "prompt": prompt, "n": 1, "size": size, "response_format": "url"},
+                    headers={"Authorization": f"Bearer {openai_key}"},
+                    json={"model": model, "prompt": prompt, "n": 1, "size": size, "quality": quality},
                 )
-                if resp.status_code != 200:
-                    error_detail = resp.json().get("error", {}).get("message", resp.text[:200])
-                    return {"error": f"DALL-E API error: {error_detail}"}
+            try:
                 data = resp.json()
-                images = data.get("data", [])
-                if not images:
-                    return {"error": "DALL-E returned no images"}
-                return {"success": True, "image_url": images[0].get("url", ""), "revised_prompt": images[0].get("revised_prompt", prompt), "model": "dall-e-3", "size": size}
-        except Exception as e:
-            return {"error": f"DALL-E generation failed: {str(e)}"}
+            except ValueError:
+                data = {}
+            if resp.status_code != 200:
+                message = (data.get("error") or {}).get("message") or resp.text[:200]
+                return {"error": f"Image API error ({resp.status_code}): {message}"}
+            image = (data.get("data") or [{}])[0]
+            b64, url = image.get("b64_json"), image.get("url")
+            if not b64 and not url:
+                return {"error": "Image API returned no image"}
+            return {
+                "success": True, "image_url": url or f"data:image/png;base64,{b64}",
+                "revised_prompt": image.get("revised_prompt", prompt), "model": model, "size": size,
+                "quality": quality, "_usage": data.get("usage") or {},
+            }
+
+        def usage_of(result: Dict[str, Any]):
+            usage = result.get("_usage") or {}
+            if key_source == "platform" and not usage.get("output_tokens"):
+                return IMAGE_HOLD_CREDITS  # no usage reported: charge the hold rather than nothing
+            return {"kind": "image", "model": model, "usage": usage, "key_source": key_source}
+
+        result = await self._metered(session, "generate_image", IMAGE_HOLD_CREDITS, call, usage_of)
+        result.pop("_usage", None)
+        return result
 
     # gTTS has no real distinct voices (one Google voice per language), so we
     # fake per-character variety by spreading our 6 named voices across
@@ -2182,48 +2172,39 @@ Respond in JSON:
         if voice not in ("alloy", "echo", "fable", "onyx", "nova", "shimmer"):
             voice = "alloy"
 
-        openai_key = await self._provider_key(session, "openai", "OPENAI_API_KEY")
+        openai_key, key_source = await self._provider_key_with_source(session, "openai", "OPENAI_API_KEY")
         if not openai_key:
             return await self._generate_audio_gtts(text, voice)
 
         model = (tool_input or {}).get("model", "tts-1")
         if model not in ("tts-1", "tts-1-hd"):
             model = "tts-1"
+        spoken = text[:4096]
+        print(f"[GENERATE_AUDIO] Calling OpenAI TTS: voice={voice} model={model} text={spoken[:60]!r}", flush=True)
 
-        print(f"[GENERATE_AUDIO] Calling OpenAI TTS: voice={voice} model={model} text={text[:60]!r}", flush=True)
-
-        try:
+        async def call() -> Dict[str, Any]:
+            import base64
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
                     "https://api.openai.com/v1/audio/speech",
-                    headers={
-                        "Authorization": f"Bearer {openai_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": model,
-                        "input": text[:4096],
-                        "voice": voice,
-                        "response_format": "mp3",
-                    },
+                    headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
+                    json={"model": model, "input": spoken, "voice": voice, "response_format": "mp3"},
                 )
-                if resp.status_code != 200:
-                    error_detail = resp.text[:200]
-                    print(f"[GENERATE_AUDIO] TTS error {resp.status_code}: {error_detail}", flush=True)
-                    return {"error": f"TTS API error: {error_detail}"}
+            if resp.status_code != 200:
+                print(f"[GENERATE_AUDIO] TTS error {resp.status_code}: {resp.text[:200]}", flush=True)
+                return {"error": f"TTS API error: {resp.text[:200]}"}
+            return {
+                "success": True, "audio_base64": base64.b64encode(resp.content).decode("utf-8"), "format": "mp3",
+                "voice": voice, "model": model, "text_length": len(spoken),
+            }
 
-                import base64
-                audio_b64 = base64.b64encode(resp.content).decode("utf-8")
-                print(f"[GENERATE_AUDIO] SUCCESS: {len(resp.content)} bytes", flush=True)
-
-                return {
-                    "success": True,
-                    "audio_base64": audio_b64,
-                    "format": "mp3",
-                    "voice": voice,
-                    "model": model,
-                    "text_length": len(text),
-                }
+        # tts-1-hd at the 2x markup costs 0.06 credits per character; hold that much, charge the exact count.
+        hold = max(1, int(len(spoken) * 0.06) + 1)
+        try:
+            return await self._metered(
+                session, "generate_audio", hold, call,
+                lambda r: {"kind": "tts", "model": model, "characters": len(spoken), "key_source": key_source},
+            )
         except Exception as e:
             print(f"[GENERATE_AUDIO] Exception: {e}", flush=True)
             return {"error": f"Audio generation failed: {str(e)}"}
@@ -2317,9 +2298,9 @@ Respond in JSON:
 
         suno_key = await self._get_user_api_key(session, "suno")
         if not suno_key:
-            fal_key = await self._provider_key(session, "fal", "FAL_KEY")
+            fal_key, key_source = await self._provider_key_with_source(session, "fal", "FAL_KEY")
             if fal_key:
-                return await self._generate_music_fal(prompt, tool_input or {}, fal_key)
+                return await self._generate_music_fal(prompt, tool_input or {}, fal_key, session, key_source)
             return {
                 "error": "No music provider available. Add a Suno or fal API key in Settings > API Keys.",
                 "help": "Go to Settings > API Keys and add a key for provider 'suno' or 'fal'.",
@@ -2367,9 +2348,9 @@ Respond in JSON:
 
         replicate_key = await self._get_user_api_key(session, "replicate")
         if not replicate_key:
-            fal_key = await self._provider_key(session, "fal", "FAL_KEY")
+            fal_key, key_source = await self._provider_key_with_source(session, "fal", "FAL_KEY")
             if fal_key:
-                return await self._generate_video_fal(prompt, tool_input or {}, fal_key)
+                return await self._generate_video_fal(prompt, tool_input or {}, fal_key, session, key_source)
             return {
                 "error": "No video provider available. Add a Replicate or fal API key in Settings > API Keys.",
                 "help": "Go to Settings > API Keys and add a key for provider 'replicate' or 'fal'.",
@@ -2450,9 +2431,15 @@ Respond in JSON:
             return None
         return value
 
-    async def _provider_key(self, session: Optional[AgentSession], provider: str, env_var: str) -> Optional[str]:
-        """The user's own key (BYOK) first, then the platform key from the environment."""
-        return self._real_key(await self._get_user_api_key(session, provider)) or self._real_key(os.getenv(env_var))
+    async def _provider_key_with_source(
+        self, session: Optional[AgentSession], provider: str, env_var: str
+    ) -> tuple:
+        """(key, "user"|"platform"): the user's own key (BYOK) first, then the platform key from the environment."""
+        user_key = self._real_key(await self._get_user_api_key(session, provider))
+        if user_key:
+            return user_key, "user"
+        platform_key = self._real_key(os.getenv(env_var))
+        return (platform_key, "platform") if platform_key else (None, None)
 
     async def _fal_run(self, model: str, payload: Dict[str, Any], fal_key: str, *, timeout_s: int) -> Dict[str, Any]:
         """Submit to the fal queue, poll until COMPLETED, return the result JSON."""
@@ -2481,7 +2468,21 @@ Respond in JSON:
                 raise RuntimeError(f"fal result error ({result.status_code}): {result.text[:300]}")
             return result.json()
 
-    async def _generate_music_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str) -> Dict[str, Any]:
+    async def _fal_metered(self, session, label: str, model: str, units: float, key_source: str, call) -> Dict[str, Any]:
+        """Run a fal call billed per published unit (track, second). BYOK fal keys are not charged."""
+        usage = {"kind": "units", "provider": "fal", "endpoint": model, "units": units}
+        hold = 0
+        if key_source == "platform" and self._billing_user(session):
+            try:
+                hold = await billing_client.quote(usage)
+            except billing_client.NotPriced:
+                return {"error": f"{model} has no published price configured; it cannot be used yet."}
+            except billing_client.BillingUnavailable:
+                return {"error": "billing_unavailable", "message": "Billing is temporarily unavailable; nothing was charged."}
+        return await self._metered(session, label, hold, call, lambda r: usage)
+
+    async def _generate_music_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str,
+                                  session: Optional[AgentSession] = None, key_source: str = "platform") -> Dict[str, Any]:
         if len(prompt) < 10:
             return {"error": "Describe the music in at least 10 characters (style, mood, instruments)."}
         instrumental = bool(tool_input.get("instrumental", False))
@@ -2494,17 +2495,22 @@ Respond in JSON:
                 payload["lyrics_optimizer"] = True
         model = os.getenv("FAL_MUSIC_MODEL", "fal-ai/minimax-music/v2.6")
         print(f"[GENERATE_MUSIC] Calling fal {model}: prompt={prompt[:80]!r}", flush=True)
-        try:
-            data = await self._fal_run(model, payload, fal_key, timeout_s=240)
-        except Exception as e:
-            print(f"[GENERATE_MUSIC] fal exception: {e}", flush=True)
-            return {"error": f"Music generation failed: {e}"}
-        audio_url = (data.get("audio") or {}).get("url")
-        if not audio_url:
-            return {"error": f"Music generation returned no audio: {str(data)[:300]}"}
-        return {"success": True, "audio_url": audio_url, "prompt": prompt, "provider": "fal", "model": model}
 
-    async def _generate_video_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str) -> Dict[str, Any]:
+        async def call() -> Dict[str, Any]:
+            try:
+                data = await self._fal_run(model, payload, fal_key, timeout_s=240)
+            except Exception as e:
+                print(f"[GENERATE_MUSIC] fal exception: {e}", flush=True)
+                return {"error": f"Music generation failed: {e}"}
+            audio_url = (data.get("audio") or {}).get("url")
+            if not audio_url:
+                return {"error": f"Music generation returned no audio: {str(data)[:300]}"}
+            return {"success": True, "audio_url": audio_url, "prompt": prompt, "provider": "fal", "model": model}
+
+        return await self._fal_metered(session, "generate_music", model, 1, key_source, call)
+
+    async def _generate_video_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str,
+                                  session: Optional[AgentSession] = None, key_source: str = "platform") -> Dict[str, Any]:
         ratio = str(tool_input.get("aspect_ratio") or "landscape")
         ratio = {"square": "1:1", "landscape": "16:9", "portrait": "9:16"}.get(ratio, ratio)
         if ratio not in ("16:9", "9:16", "1:1"):
@@ -2521,15 +2527,20 @@ Respond in JSON:
         }
         model = os.getenv("FAL_VIDEO_MODEL", "fal-ai/kling-video/v3/standard/text-to-video")
         print(f"[GENERATE_VIDEO] Calling fal {model}: prompt={prompt[:80]!r}", flush=True)
-        try:
-            data = await self._fal_run(model, payload, fal_key, timeout_s=420)
-        except Exception as e:
-            print(f"[GENERATE_VIDEO] fal exception: {e}", flush=True)
-            return {"error": f"Video generation failed: {e}"}
-        video_url = (data.get("video") or {}).get("url")
-        if not video_url:
-            return {"error": f"Video generation returned no video: {str(data)[:300]}"}
-        return {"success": True, "video_url": video_url, "prompt": prompt, "provider": "fal", "model": model}
+
+        async def call() -> Dict[str, Any]:
+            try:
+                data = await self._fal_run(model, payload, fal_key, timeout_s=420)
+            except Exception as e:
+                print(f"[GENERATE_VIDEO] fal exception: {e}", flush=True)
+                return {"error": f"Video generation failed: {e}"}
+            video_url = (data.get("video") or {}).get("url")
+            if not video_url:
+                return {"error": f"Video generation returned no video: {str(data)[:300]}"}
+            return {"success": True, "video_url": video_url, "prompt": prompt, "provider": "fal", "model": model,
+                    "duration_seconds": duration}
+
+        return await self._fal_metered(session, "generate_video", model, duration, key_source, call)
 
     async def start_session(
         self,
@@ -2682,18 +2693,6 @@ Respond in JSON:
         # Fetch user BYOK keys once at session start (cached for all steps)
         user_id = str(session.user_id) if session.user_id else ""
         _user_keys = await self._fetch_user_byok_keys(user_id)
-
-        # Credit tracking for this session
-        _ctx = session.context or {}
-        _user_role = str(_ctx.get("user_role", "user")).lower()
-        _is_superuser = str(_ctx.get("is_superuser", "")).lower() in ("1", "true", "yes")
-        _unlimited = str(_ctx.get("unlimited_credits", "")).lower() in ("1", "true", "yes")
-        _is_privileged = _is_superuser or _unlimited or _user_role in ("platform_owner", "admin")
-        _has_byok = bool(_user_keys)
-        _credits_used_total = 0
-        _credits_balance = -1  # unknown until first deduction
-        _BILLING_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8000")
-        _CREDIT_COST_LLM = 20
 
         # Load safety rules
         await safety_envelope.load_rules(db_session, str(agent.id))
@@ -3096,18 +3095,9 @@ Respond in JSON:
         """Execute a single step in the agent loop."""
         start_time = time.time()
 
-        # Derive credit-tracking variables (needed for per-step billing)
-        user_id = str(session.user_id) if session.user_id else ""
-        _ctx = session.context or {}
-        _user_role = str(_ctx.get("user_role", "user")).lower()
-        _is_superuser = str(_ctx.get("is_superuser", "")).lower() in ("1", "true", "yes")
-        _unlimited = str(_ctx.get("unlimited_credits", "")).lower() in ("1", "true", "yes")
-        _is_privileged = _is_superuser or _unlimited or _user_role in ("platform_owner", "admin")
-        _has_byok = bool(user_keys)
-        _credits_used_total = 0
+        billing_user = self._billing_user(session)
+        _credits_used_total = int((session.context or {}).get("_credits_used_total", 0) or 0)
         _credits_balance = -1
-        _BILLING_URL = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8000")
-        _CREDIT_COST_LLM = 20
 
         # Create step record
         step = AgentStep(
@@ -3119,16 +3109,43 @@ Respond in JSON:
         await db_session.commit()
         await db_session.refresh(step)
 
+        # Hold credits before the model call; nothing platform-paid runs without a hold.
+        hold_id = None
+        if billing_user:
+            try:
+                hold_id = await billing_client.reserve(
+                    billing_user, LLM_STEP_HOLD_CREDITS, "agent_llm", f"{session.id}:{session.loop_count}",
+                    {"session_id": str(session.id), "step": session.loop_count, "agent_id": str(agent.id)},
+                )
+            except (billing_client.InsufficientCredits, billing_client.BillingUnavailable) as e:
+                exhausted = isinstance(e, billing_client.InsufficientCredits)
+                step.step_type = "respond"
+                step.output_data = {"error": "credits_exhausted" if exhausted else "billing_unavailable", "message": str(e)}
+                step.duration_ms = int((time.time() - start_time) * 1000)
+                session.status = "failed"
+                session.error_message = (
+                    "Credits exhausted. Top up or change plan to continue." if exhausted
+                    else "Billing is temporarily unavailable; the agent was stopped before spending anything."
+                )
+                session.completed_at = datetime.utcnow()
+                await db_session.commit()
+                return {"error": step.output_data["error"], "credits_balance": getattr(e, "available", None)}
+
         try:
             # Get agent's next action
             logger.info(f"Session {session.id} step {session.loop_count}: get_next_action (history={len(history)})")
-            action = await self._get_next_action(
-                agent=agent,
-                goal=session.current_goal,
-                context=session.context,
-                history=history,
-                user_keys=user_keys,
-            )
+            try:
+                action = await self._get_next_action(
+                    agent=agent,
+                    goal=session.current_goal,
+                    context=session.context,
+                    history=history,
+                    user_keys=user_keys,
+                )
+            except Exception:
+                if hold_id:
+                    await billing_client.release(hold_id)
+                raise
             logger.info(f"Session {session.id} step {session.loop_count}: action={action.get('action')} tool={action.get('tool_name')}")
 
             # Track token usage from LLM call
@@ -3136,56 +3153,23 @@ Respond in JSON:
             step.tokens_used = step_tokens
             session.total_tokens_used = (session.total_tokens_used or 0) + step_tokens
 
-            # --- Credit deduction per LLM call ---
             _step_credit_info = {}
-            if not _is_privileged and user_id and user_id != "anonymous":
-                _llm_cost = 0 if _has_byok else _CREDIT_COST_LLM
-                if _llm_cost > 0:
-                    try:
-                        async with httpx.AsyncClient(timeout=5.0) as _hc:
-                            _dr = await _hc.post(
-                                f"{_BILLING_URL}/billing/credits/deduct",
-                                json={
-                                    "user_id": user_id,
-                                    "amount": _llm_cost,
-                                    "action": "agent_llm_call",
-                                    "description": f"Agent session {session.id} step {session.loop_count}",
-                                    "reference_id": str(session.id),
-                                    "reference_type": "agent_session",
-                                },
-                            )
-                            if _dr.status_code == 200:
-                                _dd = _dr.json()
-                                _credits_balance = _dd.get("balance", 0)
-                                _credits_used_total += _llm_cost
-                                _step_credit_info = {
-                                    "credits_deducted": _llm_cost,
-                                    "credits_balance": _credits_balance,
-                                    "credits_used_total": _credits_used_total,
-                                }
-                                if _credits_balance <= 0:
-                                    _step_credit_info["credit_warning"] = "zero"
-                                elif _credits_balance < 3000:
-                                    _step_credit_info["credit_warning"] = "low"
-                                logger.info(f"[Credits] Session {session.id} step {session.loop_count}: deducted {_llm_cost}, balance={_credits_balance}")
-                            elif _dr.status_code == 402:
-                                _step_credit_info = {"credit_warning": "zero", "credits_balance": 0, "credits_exhausted": True}
-                                logger.warning(f"[Credits] Session {session.id}: credits exhausted mid-loop at step {session.loop_count}")
-                    except Exception as _ce:
-                        logger.warning(f"[Credits] Deduction failed for session {session.id}: {_ce}")
-
-            # Stop execution if credits exhausted mid-loop
-            if _step_credit_info.get("credits_exhausted"):
-                step.reasoning = action.get("reasoning")
-                step.step_type = "respond"
-                step.output_data = {"error": "credits_exhausted", "message": "Credits exhausted during agent execution.", **_step_credit_info}
-                duration_ms = int((time.time() - start_time) * 1000)
-                step.duration_ms = duration_ms
-                session.status = "failed"
-                session.error_message = "Credits exhausted. Please upgrade your plan or purchase credits."
-                session.completed_at = datetime.utcnow()
-                await db_session.commit()
-                return {"error": "credits_exhausted", "credits_balance": 0}
+            usage = action.pop("_usage", None)
+            if hold_id:
+                settled = await billing_client.settle(
+                    hold_id, usage=usage, description=f"Agent step {session.loop_count} ({(usage or {}).get('model', '')})"
+                ) if usage else await billing_client.settle(hold_id, credits=LLM_STEP_HOLD_CREDITS)
+                if settled:
+                    _credits_used_total += int(settled.get("charged", 0))
+                    _credits_balance = settled.get("balance", -1)
+                    session.context = {**(session.context or {}), "_credits_used_total": _credits_used_total}
+                    _step_credit_info = {
+                        "credits_deducted": settled.get("charged", 0),
+                        "credits_balance": _credits_balance,
+                        "credits_used_total": _credits_used_total,
+                    }
+                    if _credits_balance is not None and 0 <= _credits_balance < 3000:
+                        _step_credit_info["credit_warning"] = "low" if _credits_balance > 0 else "zero"
 
             step.reasoning = action.get("reasoning")
             step.step_type = action.get("action", "think")
@@ -3713,6 +3697,14 @@ Respond in JSON:
             parsed["goal_achieved"] = True
 
         parsed["_tokens_used"] = tokens_used
+        parsed["_usage"] = {
+            "kind": "llm",
+            "provider": response.provider,
+            "model": response.model,
+            "prompt_tokens": response.usage.get("prompt_tokens", 0),
+            "completion_tokens": response.usage.get("completion_tokens", 0),
+            "key_source": getattr(response, "key_source", "platform"),
+        }
         logger.info(f"[LLM] Success via {response.provider}/{response.model} ({tokens_used} tokens, fallback={response.was_fallback})")
         return parsed
 
