@@ -42,7 +42,6 @@ from .routers import router as agents_router
 from .routers import tools_router, safety_router
 from .routers_teams import router as teams_router
 from .settings_routes import router as settings_router
-from .routers_billing import router as billing_router
 from .routers_execution import router as execution_router
 from .routers_autonomy import (
     autonomy_router,
@@ -93,7 +92,6 @@ app.include_router(tools_router)
 app.include_router(safety_router)
 app.include_router(teams_router)
 app.include_router(settings_router)
-app.include_router(billing_router)
 app.include_router(execution_router)
 app.include_router(chat_bridge_router)
 app.include_router(ssh_router)
