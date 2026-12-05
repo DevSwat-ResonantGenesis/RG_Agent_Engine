@@ -267,6 +267,8 @@ Respond in JSON:
             "memory.read": self._tool_memory_read,
             "memory_write": self._tool_memory_write,
             "memory.write": self._tool_memory_write,
+            "memory_share": self._tool_memory_share,
+            "memory.share": self._tool_memory_share,
             "memory_recall": self._tool_memory_recall,
             "memory.recall": self._tool_memory_recall,
             "memory_facts": self._tool_memory_facts,
@@ -1047,6 +1049,29 @@ Respond in JSON:
             return resp.json()
         except Exception:
             return {"ok": True}
+
+    async def _tool_memory_share(self, tool_input: Dict[str, Any], *, session: AgentSession) -> Dict[str, Any]:
+        """Write general, non-personal knowledge to the agent's shared (collective) memory: stored with the
+        agent's hash and NO user, so every user of this agent benefits. The memory service rejects content
+        that looks personal."""
+        content = (tool_input or {}).get("content")
+        if not content or not isinstance(content, str) or not content.strip():
+            return {"error": "Missing or invalid 'content'"}
+        agent_hash = (session.context or {}).get("agent_hash")
+        if not agent_hash:
+            return {"error": "Shared memory needs an agent identity; use memory_write for this user's memory."}
+        payload = {
+            "agent_hash": agent_hash,
+            "source": "agent_shared",
+            "content": content.strip(),
+            "metadata": {"shared": True, "agent_id": str(session.agent_id) if getattr(session, "agent_id", None) else None},
+        }
+        url = f"{settings.MEMORY_SERVICE_URL.rstrip('/')}/memory/ingest"
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(url, json=payload)
+        if resp.status_code != 200:
+            return {"error": f"memory.share failed: HTTP {resp.status_code}", "detail": (resp.text or "")[:300]}
+        return {"shared": True, "id": (resp.json() or {}).get("id")}
 
     async def _tool_memory_recall(self, tool_input: Dict[str, Any], *, session: AgentSession) -> Dict[str, Any]:
         """Full hash-sphere recall — the complete brain (gravity + anchors + mesh +

@@ -62,6 +62,13 @@ MEMORY_TOOLS = [
     ToolDef(name="memory_write", description="Save information to long-term memory.", category=ToolCategory.MEMORY,
             params=[ToolParam("content", ParamType.STRING, "content to save", required=True), ToolParam("tags", ParamType.ARRAY, "tags", items_type="string")],
             handler="memory.write", access={_R, _A}, priority=10, max_result_chars=1000),
+    ToolDef(name="memory_share", description=(
+                "Add GENERAL knowledge to this agent's shared memory, so the agent gets smarter for ALL of its users: "
+                "solutions that worked, how-tos, pitfalls, domain facts. Never include anything about a specific "
+                "person: no names, contact details, account data, secrets, or the user's private situation."),
+            category=ToolCategory.MEMORY,
+            params=[ToolParam("content", ParamType.STRING, "the general, non-personal lesson or fact", required=True)],
+            handler="memory.share", access={_R, _A}, priority=12, max_result_chars=500),
     ToolDef(name="memory_search", description="Deep keyword + semantic search through memories.", category=ToolCategory.MEMORY,
             params=[ToolParam("query", ParamType.STRING, "search query", required=True)],
             handler="_custom_memory_search", access={_R}, priority=15, max_result_chars=4000),
