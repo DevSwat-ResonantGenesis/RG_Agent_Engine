@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 import httpx
+
+from . import billing_client
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -169,7 +171,7 @@ async def _deduct_base_publish_credits(*, user_id: str, agent_id: str) -> Option
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.post(
             f"{BILLING_SERVICE_URL}/billing/credits/deduct",
-            headers={"x-user-id": user_id},
+            headers={"x-user-id": user_id, **billing_client._headers()},
             json={
                 "amount": BASE_PUBLISH_CREDITS,
                 "reference_type": "agent_publish_base",
@@ -4015,7 +4017,8 @@ async def start_session(
         try:
             billing_url = os.getenv("BILLING_SERVICE_URL", "http://billing_service:8000")
             async with httpx.AsyncClient(timeout=5.0) as hc:
-                bal_resp = await hc.get(f"{billing_url}/billing/credits/balance/{user_id}")
+                bal_resp = await hc.get(f"{billing_url}/billing/credits/balance/{user_id}",
+                                        headers=billing_client._headers())
                 if bal_resp.status_code == 200:
                     bal_data = bal_resp.json()
                     balance = bal_data.get("balance", 0)

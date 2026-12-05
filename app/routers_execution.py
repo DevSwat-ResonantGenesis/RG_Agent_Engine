@@ -12,6 +12,8 @@ from typing import Dict, Any, List, Optional
 from uuid import UUID as PyUUID, uuid4
 from datetime import datetime, timezone
 import httpx
+
+from . import billing_client
 import os
 import logging
 
@@ -59,6 +61,7 @@ async def execute_task(
             async with httpx.AsyncClient(timeout=5.0) as client:
                 bal_resp = await client.get(
                     f"{BILLING_SERVICE_URL}/billing/credits/balance/{user_id}",
+                    headers=billing_client._headers(),
                     timeout=5.0,
                 )
                 if bal_resp.status_code == 200:
