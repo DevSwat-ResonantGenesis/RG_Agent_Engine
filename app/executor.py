@@ -2646,6 +2646,11 @@ Respond in JSON:
         resume_history: Optional[list] = None,
     ) -> Dict[str, Any]:
         """Inner run loop — separated to enable learning wrapper."""
+        # The simple tool loop (app/simple_loop.py) runs every agent. AGENT_EXECUTOR=legacy keeps the old loop
+        # below reachable only for side-by-side measurement; it will be deleted.
+        if os.getenv("AGENT_EXECUTOR", "simple") != "legacy":
+            from . import simple_loop
+            return await simple_loop.run(self, session, agent, db_session, resume_history=resume_history)
         # === EMPTY/MEANINGLESS GOAL INTERCEPTOR ===
         # Reject goals that are empty, placeholder, or system noise BEFORE wasting tokens.
         goal_raw = (session.current_goal or "").strip()
