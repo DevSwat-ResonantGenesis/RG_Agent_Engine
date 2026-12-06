@@ -21,7 +21,9 @@ class Settings(BaseSettings):
     GATEWAY_URL: str = os.getenv("GATEWAY_URL", "http://gateway:8000")
     
     # Safety limits
-    MAX_LOOP_ITERATIONS: int = 250
+    # Default loop cap per run (agents may set safety_config.max_loops). 250 let stuck runs burn ~1,000 credits
+    # before stopping; well-scoped agents finish in 10-40 steps.
+    MAX_LOOP_ITERATIONS: int = int(os.getenv("AGENT_MAX_LOOP_ITERATIONS", "40"))
     MAX_TOKENS_PER_RUN: int = 1000000
     MAX_TOOL_CALLS_PER_STEP: int = 50  # currently unused — no code path reads this
     SAFETY_TIMEOUT_SECONDS: int = 3600
