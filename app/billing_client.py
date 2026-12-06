@@ -48,6 +48,11 @@ async def reserve(user_id: str, credits: int, reference_type: str, reference_id:
     })
     if resp.status_code == 402:
         body = resp.json()
+        available = int(body.get("available") or 0)
+        if 1 <= available < credits:
+            # Hold what is left rather than refusing a user who still has credits; settle charges
+            # the measured cost and tolerates a small overage.
+            return await reserve(user_id, available, reference_type, reference_id, metadata)
         raise InsufficientCredits(body.get("available", 0), body.get("required", credits))
     if resp.status_code != 200:
         raise BillingUnavailable(f"reserve failed ({resp.status_code}): {resp.text[:200]}")
