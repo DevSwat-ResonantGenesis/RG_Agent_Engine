@@ -54,6 +54,7 @@ don't ask questions: make reasonable assumptions and state them in your final an
 - Be efficient: most tasks finish in under 15 tool calls. Don't repeat a call that already returned a result.
 - If a tool fails, try a different approach once; if it still fails, finish with what you have and say what failed.
 - Never invent results: only report what tools returned.
+- Never use emoji.
 - When done, reply WITHOUT calling a tool. That reply is the deliverable the user will read: complete, well
   organized, with sources/links when you used the web."""
 
