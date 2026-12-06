@@ -63,6 +63,11 @@ logger = logging.getLogger(__name__)
 
 # Credits held before each agent LLM step; the measured cost is charged afterwards (excess refunded).
 LLM_STEP_HOLD_CREDITS = int(os.getenv("AGENT_LLM_STEP_HOLD_CREDITS", "300"))
+# Media models users can pick (each has a published price in RG_Billing pricing.yaml).
+IMAGE_MODELS = {"fal-ai/flux/schnell": "megapixel", "fal-ai/flux/dev": "megapixel", "fal-ai/flux-pro/v1.1": "megapixel",
+                "fal-ai/recraft/v3/text-to-image": "image", "fal-ai/ideogram/v3": "image"}
+VIDEO_MODELS = ["fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video",
+                "fal-ai/veo3/fast", "fal-ai/kling-video/v2.1/master/text-to-video"]
 # Held before a gpt-image call whose exact token count is only known from the response.
 IMAGE_HOLD_CREDITS = int(os.getenv("AGENT_IMAGE_HOLD_CREDITS", "300"))
 
@@ -1951,6 +1956,9 @@ Respond in JSON:
         prompt = (tool_input.get("prompt") or "").strip()
         if not prompt:
             return {"error": "Missing 'prompt' — describe the image you want to generate."}
+        _img_model = str((tool_input or {}).get("model") or "")
+        if _img_model.startswith("fal-ai/"):
+            return await self._generate_image_fal((tool_input or {}).get("prompt", "").strip(), _img_model, session)
         size = tool_input.get("size") or "1024x1024"
         size = {"1792x1024": "1536x1024", "1024x1792": "1024x1536"}.get(size, size)
         if size not in ("1024x1024", "1536x1024", "1024x1536"):
@@ -2391,6 +2399,30 @@ Respond in JSON:
 
         return await self._fal_metered(session, "generate_music", model, 1, key_source, call)
 
+    async def _generate_image_fal(self, prompt: str, model: str, session: Optional[AgentSession] = None) -> Dict[str, Any]:
+        """Images from fal models (billed per megapixel or per image at fal's published price)."""
+        if model not in IMAGE_MODELS:
+            return {"error": f"Unknown image model; choose one of {list(IMAGE_MODELS)}"}
+        fal_key, key_source = await self._provider_key_with_source(session, "fal", "FAL_KEY")
+        if not fal_key:
+            return {"error": "No fal key available for this image model."}
+        unit = IMAGE_MODELS[model]
+        payload = {"prompt": prompt, "image_size": "square_hd"} if unit == "megapixel" else {"prompt": prompt}
+        units = 1.05 if unit == "megapixel" else 1  # square_hd = 1024x1024
+
+        async def call() -> Dict[str, Any]:
+            try:
+                data = await self._fal_run(model, payload, fal_key, timeout_s=180)
+            except Exception as e:
+                return {"error": f"Image generation failed: {e}"}
+            images = data.get("images") or ([data["image"]] if data.get("image") else [])
+            url = (images[0] or {}).get("url") if images else None
+            if not url:
+                return {"error": f"Image generation returned no image: {str(data)[:300]}"}
+            return {"success": True, "image_url": url, "prompt": prompt, "provider": "fal", "model": model}
+
+        return await self._fal_metered(session, "generate_image", model, units, key_source, call)
+
     async def _generate_video_fal(self, prompt: str, tool_input: Dict[str, Any], fal_key: str,
                                   session: Optional[AgentSession] = None, key_source: str = "platform") -> Dict[str, Any]:
         ratio = str(tool_input.get("aspect_ratio") or "landscape")
@@ -2407,7 +2439,16 @@ Respond in JSON:
             "aspect_ratio": ratio,
             "generate_audio": bool(tool_input.get("with_audio", False)),
         }
-        model = os.getenv("FAL_VIDEO_MODEL", "fal-ai/kling-video/v3/standard/text-to-video")
+        model = str(tool_input.get("model") or os.getenv("FAL_VIDEO_MODEL", "fal-ai/kling-video/v3/standard/text-to-video"))
+        if model not in VIDEO_MODELS:
+            return {"error": f"Unknown video model; choose one of {list(VIDEO_MODELS)}"}
+        if "hailuo" in model:          # fixed 6 s clips; no aspect ratio
+            duration, payload = 6, {"prompt": prompt, "duration": "6"}
+        elif "veo3" in model:          # fixed 8 s clips
+            duration, payload = 8, {"prompt": prompt, "aspect_ratio": ratio if ratio != "1:1" else "16:9", "duration": "8s"}
+        elif "v2.1/master" in model:   # 5 or 10 s
+            duration = 10 if duration > 7 else 5
+            payload = {"prompt": prompt, "duration": str(duration), "aspect_ratio": ratio}
         print(f"[GENERATE_VIDEO] Calling fal {model}: prompt={prompt[:80]!r}", flush=True)
 
         async def call() -> Dict[str, Any]:

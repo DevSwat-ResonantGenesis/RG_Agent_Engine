@@ -171,7 +171,7 @@ AGENT_TOOLS = [
 # ── MEDIA GENERATION ──
 MEDIA_TOOLS = [
     ToolDef(name="generate_image", description="Generate an AI image from text.", category=ToolCategory.MEDIA,
-            params=[ToolParam("prompt", ParamType.STRING, "image description", required=True)],
+            params=[ToolParam("prompt", ParamType.STRING, "image description", required=True), ToolParam("model", ParamType.STRING, "optional model: openai default, or fal-ai/flux/schnell, fal-ai/flux/dev, fal-ai/flux-pro/v1.1, fal-ai/recraft/v3/text-to-image, fal-ai/ideogram/v3")],
             handler="generate_image", access={_R, _A}, requires_api_key="openai", priority=30, max_result_chars=2000),
     ToolDef(name="generate_audio", description="Generate speech from text (TTS). Call once per speaker/segment — pick a different voice per character for multi-voice narration. Uses OpenAI TTS if the user has an API key, otherwise falls back to free Google TTS automatically.", category=ToolCategory.MEDIA,
             params=[
@@ -680,7 +680,7 @@ VIDEO_TOOLS = [
     ToolDef(name="generate_video", description="Generate video from text prompt. Async — submit then poll for result.",
             category=ToolCategory.MEDIA,
             params=[ToolParam("prompt", ParamType.STRING, "video description", required=True),
-                    ToolParam("aspect_ratio", ParamType.STRING, "video aspect ratio", default="landscape", enum=["square","landscape","portrait"]),
+                    ToolParam("aspect_ratio", ParamType.STRING, "video aspect ratio", default="landscape", enum=["square","landscape","portrait", ToolParam("model", ParamType.STRING, "optional model: fal-ai/kling-video/v3/standard/text-to-video (default), fal-ai/minimax/hailuo-02/standard/text-to-video, fal-ai/veo3/fast, fal-ai/kling-video/v2.1/master/text-to-video")]),
                     ToolParam("video_id", ParamType.STRING, "poll existing generation")],
             handler="_custom_generate_video", access={_R, _A}, requires_api_key="openai", priority=35, max_result_chars=2000),
 ]
