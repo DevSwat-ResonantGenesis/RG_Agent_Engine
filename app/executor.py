@@ -617,6 +617,38 @@ Respond in JSON:
         if not query or not isinstance(query, str):
             return {"error": "Missing or invalid 'query'"}
 
+        # Tavily first (real web results; metered per search at its published price). DuckDuckGo's
+        # instant-answer API below only answers trivia-style lookups and returned 0 results for normal
+        # queries, so agents had nothing to work with.
+        tavily_key = (os.getenv("TAVILY_API_KEY") or "").split(",")[0].strip()
+        if tavily_key:
+            news = bool((tool_input or {}).get("news")) or bool(re.search(r"\b(news|today|latest|this week|headlines?)\b", query, re.I))
+            depth = "advanced" if news else "basic"
+            try:
+                max_results = max(1, min(int((tool_input or {}).get("num_results") or (tool_input or {}).get("max_results") or 6), 10))
+            except (TypeError, ValueError):
+                max_results = 6
+
+            async def _tavily() -> Dict[str, Any]:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    r = await client.post("https://api.tavily.com/search", json={
+                        "api_key": tavily_key, "query": query, "max_results": max_results, "search_depth": depth,
+                        "topic": "news" if news else "general", "include_answer": True, "include_raw_content": False})
+                    r.raise_for_status()
+                    d = r.json()
+                return {"success": True, "query": query, "answer": d.get("answer") or "",
+                        "results": [{"title": i.get("title", ""), "url": i.get("url", ""), "snippet": (i.get("content") or "")[:600],
+                                     **({"published": i["published_date"]} if i.get("published_date") else {})}
+                                    for i in d.get("results", [])]}
+
+            try:
+                res = await self._metered(session, "web_search", 20, _tavily,
+                                          lambda r: {"kind": "units", "provider": "tavily", "endpoint": f"search/{depth}", "units": 1})
+                if res.get("results") or res.get("error") in ("insufficient_credits", "billing_unavailable"):
+                    return res
+            except Exception as e:
+                logger.warning(f"Tavily search failed, falling back to DuckDuckGo: {e}")
+
         # Anti-bot headers for search API
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -4218,8 +4250,17 @@ Respond in JSON:
 
     async def _tool_get_current_time(self, tool_input: Dict[str, Any], *, session=None) -> Dict[str, Any]:
         from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
         now = datetime.now(timezone.utc)
-        return {"utc": now.isoformat(), "unix": int(now.timestamp()), "readable": now.strftime("%Y-%m-%d %H:%M:%S UTC")}
+        out: Dict[str, Any] = {"utc": now.isoformat(), "unix": int(now.timestamp()), "readable": now.strftime("%Y-%m-%d %H:%M:%S UTC")}
+        tz = str((tool_input or {}).get("timezone") or "").strip()
+        if tz and tz.upper() != "UTC":
+            try:
+                local = now.astimezone(ZoneInfo(tz))
+                out.update({"timezone": tz, "local": local.isoformat(), "local_readable": local.strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")})
+            except Exception:
+                out["timezone_error"] = f"unknown IANA timezone '{tz}' (use e.g. Asia/Tokyo, America/New_York, Europe/London)"
+        return out
 
     async def _tool_get_system_info(self, tool_input: Dict[str, Any], *, session=None) -> Dict[str, Any]:
         return {"platform": "DevSwat Agent Engine", "version": "2.0", "tools_available": len(self._handler_map), "ed_service_tools": len(self.ED_SERVICE_TOOLS)}
