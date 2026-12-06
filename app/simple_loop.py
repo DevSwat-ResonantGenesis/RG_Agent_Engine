@@ -227,6 +227,7 @@ async def run(executor, session, agent, db, resume_history: Optional[list] = Non
             settled = await billing_client.settle(hold, usage={
                 "kind": "llm", "provider": resp.provider, "model": resp.model,
                 "prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
+                "cached_tokens": int(usage.get("cached_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
                 "key_source": getattr(resp, "key_source", "platform")},
                 description=f"Agent step {session.loop_count} ({resp.model})") if usage else \
                 await billing_client.settle(hold, credits=300)
