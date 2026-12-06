@@ -34,7 +34,8 @@ TASKS = [
     "Give the capital and population of the 3 largest African countries by area, with sources.",
     "Find the current price of Bitcoin and Ethereum in USD and say where the numbers come from.",
 ]
-OUT = "/tmp/executor_ab.jsonl"
+OUT = os.getenv("AB_OUT", "/tmp/executor_ab.jsonl")
+MODES = os.getenv("AB_MODES", "simple,legacy").split(",")
 
 
 async def run_one(task: str, mode: str, user_id: str) -> dict:
@@ -82,7 +83,7 @@ async def main():
     rows = []
     with open(OUT, "w") as out:
         for task in TASKS:
-            for mode in ("simple", "legacy"):
+            for mode in MODES:
                 r = await run_one(task, mode, user_id)
                 r.update(await judge(task, r["output"] if r["status"] == "completed" else f"[{r['status']}] {r['error']}"))
                 rows.append(r)
@@ -90,7 +91,7 @@ async def main():
                 print(f"{mode:6s} {r['status']:16s} score={r['score']:>2} steps={r['steps']:>3} credits={r['credits']:>5} "
                       f"{r['seconds']:>6}s | {task[:60]}", flush=True)
     print("\n=== executor A/B ===")
-    for mode in ("simple", "legacy"):
+    for mode in MODES:
         rs = [r for r in rows if r["mode"] == mode]
         n = len(rs)
         print(f"  {mode:6s} success {sum(bool(r.get('success')) for r in rs)}/{n}  mean score {sum(r['score'] for r in rs)/n:.2f}  "
