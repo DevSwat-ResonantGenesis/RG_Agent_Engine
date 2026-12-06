@@ -26,6 +26,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from .celery_app import celery_app
 from .db import async_session
 from .models import AgentDefinition, AgentSession, AgentSchedule
+from .executor import agent_executor  # was missing: every Celery-run session raised NameError
 from .executor import AgentExecutor
 
 logger = logging.getLogger(__name__)
@@ -114,47 +115,6 @@ def execute_agent_session(
                 return {"status": "timeout", "session_id": session_id}
     
     return run_async(_execute())
-
-
-@celery_app.task(
-    bind=True,
-    name="app.tasks.execute_agent_step",
-    max_retries=2,
-)
-def execute_agent_step(
-    self,
-    session_id: str,
-    step_number: int,
-) -> Dict[str, Any]:
-    """
-    Execute a single agent step.
-    
-    Used for fine-grained control over execution.
-    """
-    logger.info(f"Executing step {step_number} for session: {session_id}")
-    
-    async def _execute_step():
-        async with async_session() as db_session:
-            session = await db_session.get(AgentSession, UUID(session_id))
-            if not session:
-                return {"status": "error", "error": "Session not found"}
-            
-            agent = await db_session.get(AgentDefinition, session.agent_id)
-            if not agent:
-                return {"status": "error", "error": "Agent not found"}
-            
-            # Execute single step
-            result = await agent_executor._execute_step(
-                session=session,
-                agent=agent,
-                tools=[],  # Will be loaded in executor
-                history=[],  # Will be loaded from session
-                db_session=db_session,
-            )
-            
-            return result
-    
-    return run_async(_execute_step())
 
 
 @celery_app.task(name="app.tasks.scheduled_agent_trigger")

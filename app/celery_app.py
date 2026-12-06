@@ -58,7 +58,6 @@ celery_app.conf.update(
     ),
     task_routes={
         "app.tasks.execute_agent_session": {"queue": "agents"},
-        "app.tasks.execute_agent_step": {"queue": "agents"},
         "app.tasks.scheduled_agent_trigger": {"queue": "scheduled"},
         "app.tasks.high_priority_agent": {"queue": "agents.high"},
     },
