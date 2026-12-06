@@ -505,7 +505,7 @@ Respond in JSON:
             news = bool((tool_input or {}).get("news")) or bool(re.search(r"\b(news|today|latest|this week|headlines?)\b", query, re.I))
             depth = "advanced" if news else "basic"
             try:
-                max_results = max(1, min(int((tool_input or {}).get("num_results") or (tool_input or {}).get("max_results") or 6), 10))
+                max_results = max(1, min(int((tool_input or {}).get("num_results") or (tool_input or {}).get("max_results") or 5), 10))
             except (TypeError, ValueError):
                 max_results = 6
 
@@ -517,7 +517,7 @@ Respond in JSON:
                     r.raise_for_status()
                     d = r.json()
                 return {"success": True, "query": query, "answer": d.get("answer") or "",
-                        "results": [{"title": i.get("title", ""), "url": i.get("url", ""), "snippet": (i.get("content") or "")[:600],
+                        "results": [{"title": i.get("title", ""), "url": i.get("url", ""), "snippet": (i.get("content") or "")[:350],
                                      **({"published": i["published_date"]} if i.get("published_date") else {})}
                                     for i in d.get("results", [])]}
 

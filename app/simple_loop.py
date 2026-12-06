@@ -75,11 +75,31 @@ def _resolve_model(agent) -> tuple[Optional[str], Optional[str]]:
     return preferred, model
 
 
-def _tool_defs(agent) -> tuple[List[Dict[str, Any]], set]:
+CORE_TOOLS = ["web_search", "fetch_url"]
+MAX_SMART_TOOLS = int(os.getenv("AGENT_MAX_SMART_TOOLS", "8"))
+
+
+async def _tool_defs(agent, goal: str) -> tuple[List[Dict[str, Any]], set]:
+    """The tools the model sees (with full schemas, so it calls them correctly).
+    Agents with an explicit tool list get exactly that list. 'Smart' agents get the tool classifier's best
+    matches for the goal plus web search/fetch (about 8 tools, not all 219: schemas cost tokens on every call)."""
     from .rg_tool_registry.builtin_tools import build_registry
     registry = {t.name: t for t in build_registry().get_all()}
-    wanted = [TOOL_ALIASES.get(n, n) for n in (agent.tools or [])] or DEFAULT_TOOLS
     blocked = set(agent.blocked_actions or [])
+    if agent.tools:
+        wanted = [TOOL_ALIASES.get(n, n) for n in agent.tools]
+    else:
+        wanted = []
+        try:
+            import asyncio
+            from .tool_classifier import tool_classifier
+            top = await asyncio.wait_for(tool_classifier.predict_top_n(
+                goal=goal, n=MAX_SMART_TOOLS + 4, user_id=str(agent.user_id) if agent.user_id else None), timeout=5.0)
+            wanted = [t for t, _ in top]
+        except Exception as e:
+            logger.info("tool classifier unavailable (%s); using the default tool set", type(e).__name__)
+        wanted = CORE_TOOLS + [t for t in wanted if t in registry] or DEFAULT_TOOLS
+        wanted = list(dict.fromkeys(wanted))[:MAX_SMART_TOOLS] if len(wanted) > 2 else DEFAULT_TOOLS
     names = [n for n in dict.fromkeys(wanted) if n in registry and n not in blocked]
     return [registry[n].to_openai() for n in names], set(names)
 
@@ -126,7 +146,7 @@ async def run(executor, session, agent, db, resume_history: Optional[list] = Non
         return await _finish(session, db, "failed", error="Goal is empty or too short. Please provide a specific task.")
     started = time.time()
     max_steps, max_credits = _limits(agent)
-    tools, tool_names = _tool_defs(agent)
+    tools, tool_names = await _tool_defs(agent, goal)
     provider, model = _resolve_model(agent)
     billing_user = executor._billing_user(session)
     user_keys = await executor._fetch_user_byok_keys(str(session.user_id)) if session.user_id else None
