@@ -2311,6 +2311,7 @@ async def execute_tool_direct(request: Request):
         class _Ctx:
             pass
         session_obj = _Ctx()
+        session_obj.id = f"direct-{uuid.uuid4().hex[:12]}"  # metered tools label their credit hold with it
         session_obj.user_id = user_id
         session_obj.context = {
             "org_id": request.headers.get("x-org-id", ""),
