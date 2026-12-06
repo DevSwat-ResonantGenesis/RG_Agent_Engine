@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 MAX_CREDITS_PER_RUN = int(os.getenv("AGENT_MAX_CREDITS_PER_RUN", "1500"))
 MAX_REPEAT_CALLS = 3
+TOOL_RESULT_CHARS = int(os.getenv("AGENT_TOOL_RESULT_CHARS", "3500"))   # what one tool result may add to the context
+OLD_RESULT_CHARS = 600   # tool results already used in an earlier step shrink to this, so context doesn't snowball
 DEFAULT_TOOLS = ["web_search", "news_search", "fetch_url", "read_webpage", "read_many_pages", "wikipedia",
                  "memory_read", "memory_write", "memory_search", "get_current_time", "weather", "send_email",
                  "generate_image", "scrape_page"]
@@ -255,5 +257,11 @@ async def run(executor, session, agent, db, resume_history: Optional[list] = Non
                 result = await executor._execute_tool(name, args, session)
                 step.duration_ms = int((time.time() - t0) * 1000)
             step.tool_output = result if isinstance(result, dict) else {"result": result}
-            messages.append({"role": "tool", "tool_call_id": c.id, "content": _clip(result)})
+            messages.append({"role": "tool", "tool_call_id": c.id, "content": _clip(result, TOOL_RESULT_CHARS)})
         await db.commit()
+        # Results from earlier rounds have been read already: keep a short excerpt so every later model call
+        # doesn't pay for whole pages again (this roughly halves credits on research tasks).
+        last_assistant = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
+        for m in messages[:last_assistant]:
+            if m.get("role") == "tool" and len(m.get("content") or "") > OLD_RESULT_CHARS:
+                m["content"] = m["content"][:OLD_RESULT_CHARS] + "…(earlier result, shortened)"
